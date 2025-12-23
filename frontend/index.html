@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kailash Trip Planner – PoC</title>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+      .row { display: flex; gap: 24px; align-items: flex-start; }
+      .col { flex: 1; min-width: 260px; }
+      h2 { margin: 0 0 12px; }
+      .card { border: 1px solid #e5e5e5; border-radius: 10px; padding: 12px; }
+      .list { border-top: 1px solid #eee; margin-top: 8px; padding-top: 8px; }
+      .item { padding: 8px 0; border-bottom: 1px solid #f2f2f2; }
+      .warn { background: #ffe9e9; border: 1px solid #ffd0d0; border-radius: 8px; padding: 10px; margin: 8px 0; }
+      .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; border: 1px solid #ddd; }
+      .badge.ready { background: #e8fff0; border-color: #b7f5c8; }
+      .badge.blocked { background: #fff4e8; border-color: #ffd3a3; }
+      .badge.draft { background: #eef3ff; border-color: #c8d8ff; }
+      button { padding: 8px 12px; border-radius: 8px; border: 1px solid #ddd; background: #f7f7f7; cursor: pointer; }
+      button:disabled { opacity: .6; cursor: not-allowed; }
+      .muted { color: #666; font-size: 12px; }
+      .error { background: #fff3cd; border: 1px solid #ffe69c; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+      .task { display: flex; gap: 10px; align-items: center; }
+      .strike { text-decoration: line-through; color: #777; }
+    </style>
+  </head>
+
+  <body>
+    <div id="errorBox" class="error" style="display:none;"></div>
+
+    <div class="row">
+      <div class="col">
+        <h2>🗺️ Itinerary</h2>
+        <div class="card">
+          <div id="itineraryList" class="list"></div>
+          <div style="margin-top: 12px;">
+            <button id="createBtn">Create Kailash Trip</button>
+            <div class="muted" style="margin-top:6px;">Uses in-memory store; refresh resets backend data.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <h2 style="margin:0;">⚠️ Warnings</h2>
+          <span id="statusBadge" class="badge draft">DRAFT</span>
+        </div>
+
+        <div class="card">
+          <div id="warningsList"></div>
+          <div id="causalLine" class="muted" style="margin-top:10px;"></div>
+        </div>
+      </div>
+
+      <div class="col">
+        <h2>🛠️ Ops Tasks</h2>
+        <div class="card">
+          <div id="tasksList"></div>
+          <div class="muted" style="margin-top:10px;">
+            Clicking a task toggles DONE/OPEN and recomputes warnings + trip state.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      // No frameworks. No eval. CSP-friendly.
+
+      const API = "/api/v1";
+
+      const el = (id) => document.getElementById(id);
+      const errorBox = el("errorBox");
+
+      let currentTripId = null;
+
+      function showError(msg) {
+        errorBox.style.display = "block";
+        errorBox.textContent = msg;
+      }
+
+      function clearError() {
+        errorBox.style.display = "none";
+        errorBox.textContent = "";
+      }
+
+      async function apiGet(path) {
+        const r = await fetch(path, { headers: { "Accept": "application/json" } });
+        if (!r.ok) {
+          const txt = await r.text();
+          throw new Error(`${r.status} ${r.statusText}: ${txt}`);
+        }
+        return r.json();
+      }
+
+      async function apiPost(path) {
+        const r = await fetch(path, { method: "POST", headers: { "Accept": "application/json" } });
+        if (!r.ok) {
+          const txt = await r.text();
+          throw new Error(`${r.status} ${r.statusText}: ${txt}`);
+        }
+        return r.json();
+      }
+
+      function setBadge(status) {
+        const b = el("statusBadge");
+        b.classList.remove("draft", "blocked", "ready");
+        const s = (status || "DRAFT").toLowerCase();
+        b.textContent = status || "DRAFT";
+        if (s === "ready") b.classList.add("ready");
+        else if (s === "blocked") b.classList.add("blocked");
+        else b.classList.add("draft");
+      }
+
+      function renderItinerary(trip) {
+        const wrap = el("itineraryList");
+        wrap.innerHTML = "";
+        const items = (trip?.itinerary?.days || trip?.itinerary?.itinerary || trip?.itinerary?.schedule || []);
+        // We support multiple possible sample schemas; if none, just show locations.
+        const locations = trip?.itinerary?.locations || [];
+
+        const data = Array.isArray(items) && items.length ? items : locations.map((x) => ({ label: x }));
+
+        data.forEach((d) => {
+          const div = document.createElement("div");
+          div.className = "item";
+          div.textContent = (d.date ? `${d.date} — ` : "") + (d.label || d.title || JSON.stringify(d));
+          wrap.appendChild(div);
+        });
+      }
+
+      function renderWarnings(trip) {
+        const wrap = el("warningsList");
+        wrap.innerHTML = "";
+        const warnings = trip?.warnings || [];
+        if (!warnings.length) {
+          wrap.innerHTML = `<div class="muted">No warnings 🎉</div>`;
+          return;
+        }
+        warnings.forEach((w) => {
+          const div = document.createElement("div");
+          div.className = "warn";
+          div.textContent = w.message || w;
+          wrap.appendChild(div);
+        });
+      }
+
+      function renderCausal(trip) {
+        const line = trip?.causal_explanation || "";
+        el("causalLine").textContent = line ? `Because: ${line}` : "";
+      }
+
+      function renderTasks(trip) {
+        const wrap = el("tasksList");
+        wrap.innerHTML = "";
+        const tasks = trip?.ops_tasks || [];
+        if (!tasks.length) {
+          wrap.innerHTML = `<div class="muted">No tasks.</div>`;
+          return;
+        }
+        tasks.forEach((t) => {
+          const row = document.createElement("div");
+          row.className = "item task";
+
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = (t.status === "DONE");
+          cb.addEventListener("change", async () => {
+            try {
+              clearError();
+              await apiPost(`${API}/trips/${currentTripId}/ops/tasks/${t.task_id}/toggle`);
+              await refresh();
+            } catch (e) {
+              showError(`Task toggle failed: ${e.message}`);
+              cb.checked = !cb.checked;
+            }
+          });
+
+          const label = document.createElement("span");
+          label.textContent = t.label || t.key || t.task_id;
+          if (t.status === "DONE") label.className = "strike";
+
+          row.appendChild(cb);
+          row.appendChild(label);
+          wrap.appendChild(row);
+        });
+      }
+
+      async function refresh() {
+        // Prefer /latest: avoids stale trip IDs after backend restart
+        const trip = await apiGet(`${API}/trips/latest`);
+        currentTripId = trip.trip_id;
+
+        setBadge(trip.status);
+        renderItinerary(trip);
+        renderWarnings(trip);
+        renderCausal(trip);
+        renderTasks(trip);
+      }
+
+      async function createTrip() {
+        clearError();
+        const payload = await apiGet(`${API}/demo/kailash_trip_json`);
+        const res = await fetch(`${API}/trips`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ payload }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        await refresh();
+      }
+
+      el("createBtn").addEventListener("click", async () => {
+        try { await createTrip(); } catch (e) { showError(`Create failed: ${e.message}`); }
+      });
+
+      // Boot
+      (async () => {
+        try {
+          clearError();
+          await refresh();
+        } catch (e) {
+          // No trips yet => create one automatically to avoid empty PoC
+          try {
+            await createTrip();
+          } catch (e2) {
+            showError(`UI boot failed: ${e2.message}`);
+          }
+        }
+      })();
+    </script>
+  </body>
+</html>
+

@@ -1,0 +1,201 @@
+# backend/app/rules.py
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _safe_list(v: Any) -> List[Any]:
+    return v if isinstance(v, list) else []
+
+
+def _safe_dict(v: Any) -> Dict[str, Any]:
+    return v if isinstance(v, dict) else {}
+
+
+def _parse_iso_dt(s: Any) -> Optional[datetime]:
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _ensure_warnings(trip: Dict[str, Any]) -> List[Dict[str, Any]]:
+    w = trip.get("warnings")
+    if isinstance(w, list):
+        # allow list[str] or list[dict] and normalize later
+        return w  # type: ignore[return-value]
+    trip["warnings"] = []
+    return trip["warnings"]  # type: ignore[return-value]
+
+
+def validate_trip(trip: Dict[str, Any], strict: bool = False) -> Tuple[bool, List[str]]:
+    """
+    Very lightweight validation. This is a PoC; we don't enforce a schema.
+    Returns: (ok, issues)
+    """
+    issues: List[str] = []
+    if not isinstance(trip, dict):
+        return (False, ["trip payload is not a dict"])
+
+    # id is recommended but not required in PoC (Store can generate)
+    title = trip.get("title")
+    if title is not None and not isinstance(title, str):
+        issues.append("title must be a string if provided")
+
+    tasks = trip.get("ops_tasks")
+    if tasks is not None and not isinstance(tasks, list):
+        issues.append("ops_tasks must be a list if provided")
+
+    meta = trip.get("meta")
+    if meta is not None and not isinstance(meta, dict):
+        issues.append("meta must be a dict if provided")
+
+    if strict and issues:
+        return (False, issues)
+    return (True, issues)
+
+
+def evaluate_trip(trip: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Best-effort rules evaluation.
+
+    Output contract (consumed by Store._recompute()):
+      - warnings: List[Dict[str, Any]]
+      - explain:  List[str]
+      - state:    "DRAFT" | "BLOCKED" | "READY"
+      - risk_band: str
+
+    MUST NEVER raise.
+    """
+    try:
+        t: Dict[str, Any] = dict(trip) if isinstance(trip, dict) else {"trip": trip}
+
+        ok, issues = validate_trip(t, strict=False)
+
+        meta = _safe_dict(t.get("meta"))
+        tasks = _safe_list(t.get("ops_tasks"))
+
+        max_alt = 0
+        try:
+            max_alt = int(meta.get("max_altitude_m") or 0)
+        except Exception:
+            max_alt = 0
+
+        warnings_out: List[Dict[str, Any]] = []
+        explain: List[str] = []
+
+        # Convert any existing warnings (strings) to dicts gently
+        existing = _ensure_warnings(t)
+        for w in existing:
+            if isinstance(w, dict):
+                warnings_out.append(w)
+            elif isinstance(w, str):
+                warnings_out.append(
+                    {
+                        "code": "NOTE",
+                        "title": w,
+                        "detail": "",
+                        "severity": "INFO",
+                    }
+                )
+
+        if not ok:
+            for msg in issues:
+                warnings_out.append(
+                    {
+                        "code": "VALIDATION",
+                        "title": "Validation note",
+                        "detail": msg,
+                        "severity": "INFO",
+                    }
+                )
+            explain.append("Validation issues found (non-blocking in PoC).")
+
+        # Rule 1: High altitude requires medical clearance done
+        if max_alt >= 4500:
+            med_done = any(
+                isinstance(x, dict)
+                and x.get("kind") == "MEDICAL_CLEARANCE"
+                and str(x.get("status") or "").upper() == "DONE"
+                for x in tasks
+            )
+            if not med_done:
+                warnings_out.append(
+                    {
+                        "code": "MEDICAL_NOT_VERIFIED",
+                        "title": "Medical clearance required but not verified.",
+                        "detail": "Above 4,500m, medical clearance is mandatory.",
+                        "severity": "BLOCKING",
+                    }
+                )
+                explain.append("Blocked: max altitude >= 4500m and Medical Clearance task is not DONE.")
+
+        # Rule 2: Permits pending => warn
+        permits_open = 0
+        for x in tasks:
+            if not isinstance(x, dict):
+                continue
+            if x.get("kind") == "PERMITS" and str(x.get("status") or "OPEN").upper() != "DONE":
+                permits_open += 1
+        if permits_open:
+            warnings_out.append(
+                {
+                    "code": "PERMITS_PENDING",
+                    "title": "Permits pending",
+                    "detail": f"{permits_open} permit task(s) still open.",
+                    "severity": "WARN",
+                }
+            )
+            explain.append("Permits pending: increases schedule risk.")
+
+        # Rule 3: If created_at looks invalid, add info note (do not block)
+        created_at = t.get("created_at")
+        if created_at and _parse_iso_dt(created_at) is None:
+            warnings_out.append(
+                {
+                    "code": "CREATED_AT_INVALID",
+                    "title": "created_at timestamp format looks invalid",
+                    "detail": str(created_at),
+                    "severity": "INFO",
+                }
+            )
+
+        state = "BLOCKED" if any(w.get("severity") == "BLOCKING" for w in warnings_out if isinstance(w, dict)) else "READY"
+
+        # crude risk band heuristic (PoC)
+        risk_band = "LOW"
+        if max_alt >= 4500:
+            risk_band = "MEDIUM_HIGH"
+        if state == "BLOCKED":
+            risk_band = "HIGH"
+
+        return {
+            "warnings": warnings_out,
+            "explain": explain,
+            "state": state,
+            "risk_band": risk_band,
+        }
+
+    except Exception as e:
+        # Absolute last line of defense: never raise
+        base: Dict[str, Any] = dict(trip) if isinstance(trip, dict) else {"trip": trip}
+        warnings = _ensure_warnings(base)
+        # normalize into dict warning
+        warnings.append(
+            {
+                "code": "RULES_CRASH",
+                "title": "rules.evaluate_trip crashed (ignored)",
+                "detail": repr(e),
+                "severity": "WARN",
+            }
+        )
+        return {
+            "warnings": warnings,
+            "explain": ["Rules engine crashed; using fallback warning."],
+            "state": base.get("state", "DRAFT"),
+            "risk_band": base.get("risk_band", "MEDIUM_HIGH"),
+        }
+
